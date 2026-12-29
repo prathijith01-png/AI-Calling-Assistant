@@ -8,9 +8,10 @@
     "backend"
   ],
   "scripts": {
-    "dev": "npm run dev --workspace frontend",
+    "dev": "npm run dev:full",
+    "dev:frontend": "npm run dev --workspace frontend",
     "dev:server": "npm run dev --workspace backend",
-    "dev:full": "concurrently -k -n server,web \"npm:dev:server\" \"npm:dev\"",
+    "dev:full": "concurrently -k -n server,web \"npm:dev:server\" \"npm:dev:frontend\"",
     "build": "npm run build --workspace frontend",
     "build:server": "npm run build --workspace backend",
     "start:server": "npm run start --workspace backend",

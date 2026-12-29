@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AudioLines,
   Check,
@@ -24,10 +24,16 @@ import {
   getHealth,
   getSettings,
   getVoices,
+  sendAudioTranscript,
   sendMockTranscript,
+  synthesizeSpeech,
   subscribeToCallEvents,
   updateSettings,
 } from "./api.js";
+import {
+  encodeRecordingAsWav,
+  getSpeechRecognitionConstructor,
+} from "./browserSpeech.js";
 
 const phases = [
   { id: "incoming", label: "Incoming" },
@@ -68,6 +74,8 @@ function callerInitials(name) {
 function SettingsPanel({
   settings,
   voices,
+  speechToTextMode,
+  textToSpeechMode,
   loading,
   error,
   saving,
@@ -149,23 +157,25 @@ function SettingsPanel({
           </div>
 
           <label className="field">
-            <span className="field-label">Voice selection</span>
+            <span className="field-label">Tamil female voice</span>
             <span className="select-wrap">
               <select
-                value={settings.voiceId}
+                value={voices.some((voice) => voice.id === settings.voiceId) ? settings.voiceId : ""}
                 onChange={(event) => onChange("voiceId", event.target.value)}
                 disabled={!voices.length}
               >
-                {voices.map((voice) => (
-                  <option value={voice.id} key={voice.id}>{voice.name}</option>
-                ))}
+                {voices.length
+                  ? voices.map((voice) => <option value={voice.id} key={voice.id}>{voice.name}</option>)
+                  : <option value="">Tamil female voice requires Azure Speech</option>}
               </select>
               <ChevronDown size={16} aria-hidden="true" />
             </span>
             <span className="field-hint">
-              {voices.find((voice) => voice.id === settings.voiceId)?.mock
-                ? "Mock voice profile · no audio is generated."
-                : "Voices are provided by the configured speech provider."}
+              {voices.length
+                ? "Tamil female voice from the configured provider · Friendly mode is warm and conversational."
+                : textToSpeechMode === "real"
+                  ? "No Tamil female neural voice was returned by the configured provider."
+                  : "Configure HF_TOKEN for the Hugging Face model or Azure Speech. Other system voices are not offered."}
             </span>
           </label>
 
@@ -179,7 +189,15 @@ function SettingsPanel({
 
       <div className="privacy-note">
         <CircleHelp size={15} strokeWidth={1.7} />
-        <span>Mock preview · no real calls or audio.</span>
+        <span>
+          {speechToTextMode === "real"
+            ? "Microphone audio is sent to Azure for transcription."
+            : "Speech recognition uses this browser."}{" "}
+          {textToSpeechMode === "real"
+            ? "Tamil voice audio is synthesized by the configured provider."
+            : "Configure Hugging Face or Azure to enable Tamil female voice audio."}{" "}
+          Phone calls remain mock-only.
+        </span>
       </div>
     </section>
   );
@@ -200,12 +218,21 @@ function CallPanel({
   mockMode,
   busy,
   error,
+  voiceNotice,
   transcriptBusy,
+  speechListening,
+  speechRecognitionSupported,
+  speechToTextMode,
+  textToSpeechMode,
+  speechLanguage,
   onStartDemo,
   onAttend,
   onDecline,
   onEnd,
   onSendTranscript,
+  onStartSpeechInput,
+  onStopSpeechInput,
+  onSpeechLanguageChange,
 }) {
   const [mockText, setMockText] = useState("");
   const callState = call?.status ?? "idle";
@@ -261,7 +288,9 @@ function CallPanel({
                 : call.isMock
                   ? callState === "incoming"
                     ? "Mock incoming call · no phone connection"
-                    : "Mock session · no microphone or audio connected"
+                    : textToSpeechMode === "real"
+                      ? "Mock session · configured speech enabled"
+                      : "Mock session · Tamil voice output unavailable"
                   : callState === "incoming"
                     ? "Incoming call from telephony provider"
                     : callState === "connecting"
@@ -307,6 +336,7 @@ function CallPanel({
         )}
 
         {error && <p className="form-error call-error" role="alert">{error}</p>}
+        {call && voiceNotice && <p className="call-notice" role="status">{voiceNotice}</p>}
 
         <div className="phase-track" aria-label="Call phases">
           {phases.map((phase, index) => {
@@ -363,8 +393,28 @@ function CallPanel({
 
         {call?.isMock && callState === "listening" && (
           <form className="mock-transcript-form" onSubmit={submitMockTranscript}>
+            <button
+              className={`secondary-button speech-input-button${speechListening ? " is-recording" : ""}`}
+              type="button"
+              onClick={speechListening ? onStopSpeechInput : onStartSpeechInput}
+              disabled={transcriptBusy || (!speechRecognitionSupported && !speechListening)}
+              aria-pressed={speechListening}
+              title={speechRecognitionSupported
+                ? speechToTextMode === "real" ? "Record up to 14 seconds for Azure transcription" : "Speak a demo caller message"
+                : "Speech recognition is not supported by this browser"}
+            >
+              <Mic2 size={13} />
+              {speechListening ? speechToTextMode === "real" ? "Stop & transcribe" : "Stop" : speechToTextMode === "real" ? "Record" : "Speak"}
+            </button>
+            <label className="speech-language-wrap" aria-label="Recognition language">
+              <select aria-label="Recognition language" value={speechLanguage} onChange={(event) => onSpeechLanguageChange(event.target.value)}>
+                <option value="mixed">Tamil + English</option>
+                <option value="ta-IN">Tamil</option>
+                <option value="en-IN">English (India)</option>
+              </select>
+            </label>
             <input
-              aria-label="Mock caller transcript"
+              aria-label="Demo caller transcript"
               placeholder="Type a demo caller message…"
               maxLength={2000}
               value={mockText}
@@ -378,7 +428,13 @@ function CallPanel({
 
         <div className="transcript-footnote">
           <Mic2 size={14} />
-          <span>{call?.isMock ? "Demo text only · no microphone audio is captured." : "Transcript updates arrive from the call provider."}</span>
+          <span>{call?.isMock
+            ? speechToTextMode === "real"
+              ? "Azure speech · mixed mode detects one language per utterance; code-switching may vary."
+              : speechLanguage === "mixed"
+                ? "Browser fallback · less accurate; mixed-language recognition varies (Tamil locale by default)."
+                : "Browser recognition fallback · less accurate; configure Azure credentials for cloud recognition."
+            : "Transcript updates arrive from the call provider."}</span>
         </div>
       </section>
     </div>
@@ -505,9 +561,18 @@ function CallHistory({ calls, page, limit, total, loading, error, onPageChange, 
 }
 
 export default function App() {
+  const recognitionRef = useRef(null);
+  const recorderRef = useRef(null);
+  const recordingStreamRef = useRef(null);
+  const recordingTimerRef = useRef(null);
+  const audioRef = useRef(null);
+  const audioUrlRef = useRef(null);
   const [activePage, setActivePage] = useState("dashboard");
   const [settings, setSettings] = useState(null);
   const [voices, setVoices] = useState([]);
+  const [speechToTextMode, setSpeechToTextMode] = useState("mock");
+  const [textToSpeechMode, setTextToSpeechMode] = useState("mock");
+  const [speechLanguage, setSpeechLanguage] = useState("mixed");
   const [activeCall, setActiveCall] = useState(null);
   const [mockMode, setMockMode] = useState(true);
   const [initialLoading, setInitialLoading] = useState(true);
@@ -519,7 +584,9 @@ export default function App() {
   const [settingsError, setSettingsError] = useState("");
   const [callBusy, setCallBusy] = useState(false);
   const [callError, setCallError] = useState("");
+  const [voiceNotice, setVoiceNotice] = useState("");
   const [transcriptBusy, setTranscriptBusy] = useState(false);
+  const [speechListening, setSpeechListening] = useState(false);
   const [history, setHistory] = useState({ items: [], page: 1, limit: 10, total: 0 });
   const [historyPage, setHistoryPage] = useState(1);
   const [historyLoading, setHistoryLoading] = useState(true);
@@ -533,16 +600,33 @@ export default function App() {
     async function loadDashboard() {
       setInitialLoading(true);
       setInitialError("");
+      setSettingsError("");
       try {
-        const [health, loadedSettings, voiceResponse, activeResponse] = await Promise.all([
+        const [health, loadedSettings, activeResponse] = await Promise.all([
           getHealth(),
           getSettings(),
-          getVoices(),
           getActiveCall(),
         ]);
         if (cancelled) return;
-        setSettings(loadedSettings);
-        setVoices(voiceResponse.voices);
+        let voiceResponse;
+        let voiceError = "";
+        try {
+          voiceResponse = await getVoices();
+        } catch (error) {
+          voiceError = errorMessage(error);
+        }
+        if (cancelled) return;
+        const availableVoices = voiceResponse?.providerMode === "real" ? voiceResponse.voices : [];
+        setSettings({
+          ...loadedSettings,
+          voiceId: availableVoices.some((voice) => voice.id === loadedSettings.voiceId)
+            ? loadedSettings.voiceId
+            : availableVoices[0]?.id ?? loadedSettings.voiceId,
+        });
+        setVoices(availableVoices);
+        setSettingsError(voiceError);
+        setSpeechToTextMode(health.providerModes.speechToText);
+        setTextToSpeechMode(voiceResponse?.providerMode ?? health.providerModes.textToSpeech);
         setActiveCall(activeResponse.call);
         setMockMode(health.mockMode);
         setBackendStatus("connected");
@@ -559,6 +643,19 @@ export default function App() {
       cancelled = true;
     };
   }, [retryToken]);
+
+  useEffect(() => () => {
+    recognitionRef.current?.abort();
+    discardAzureRecording(false);
+    audioRef.current?.pause();
+    if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!activeCall || !["listening", "speaking"].includes(activeCall.status)) {
+      discardAzureRecording();
+    }
+  }, [activeCall?.id, activeCall?.status]);
 
   useEffect(() => {
     let cancelled = false;
@@ -638,6 +735,7 @@ export default function App() {
   async function startDemo() {
     setCallBusy(true);
     setCallError("");
+    setVoiceNotice("");
     try {
       setActiveCall(await createMockCall());
       setHistoryRefresh((value) => value + 1);
@@ -652,15 +750,189 @@ export default function App() {
     if (!activeCall) return;
     setCallBusy(true);
     setCallError("");
+    setVoiceNotice("");
     try {
       const updated = await action(activeCall.id);
       setActiveCall(["incoming", "connecting", "listening", "speaking"].includes(updated.status) ? updated : null);
       setHistoryRefresh((value) => value + 1);
+      return updated;
     } catch (error) {
       setCallError(errorMessage(error));
+      return null;
     } finally {
       setCallBusy(false);
     }
+  }
+
+  async function attendCall() {
+    const updated = await runCallAction(answerCall);
+    if (!updated || !settings) return;
+    if (textToSpeechMode !== "real") {
+      setVoiceNotice("Call is listening, but Tamil female voice playback needs HF_TOKEN or Azure Speech. You can still type a demo caller message.");
+      return;
+    }
+    try {
+      const audio = await synthesizeSpeech(settings.introduction, settings.voiceId, settings.voiceMode);
+      if (!audio) throw new Error("The configured text-to-speech provider did not return audio.");
+      releaseAudioPlayback();
+      const url = URL.createObjectURL(audio);
+      audioUrlRef.current = url;
+      const player = new Audio(url);
+      audioRef.current = player;
+      player.onended = releaseAudioPlayback;
+      player.onerror = () => {
+        releaseAudioPlayback();
+        setCallError("Azure speech audio could not be played by this browser.");
+      };
+      await player.play();
+    } catch (error) {
+      releaseAudioPlayback();
+      setCallError(errorMessage(error));
+    }
+  }
+
+  function releaseAudioPlayback() {
+    audioRef.current?.pause();
+    if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+    audioRef.current = null;
+    audioUrlRef.current = null;
+  }
+
+  function startSpeechInput() {
+    if (!activeCall) return;
+    if (speechToTextMode === "real") {
+      void startAzureRecording();
+      return;
+    }
+
+    const SpeechRecognition = getSpeechRecognitionConstructor();
+    if (!SpeechRecognition) {
+      setCallError("Speech recognition is not supported by this browser. You can type a demo message instead.");
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.lang = speechLanguage === "mixed"
+      ? "ta-IN"
+      : speechLanguage;
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+    recognition.onresult = (event) => {
+      const text = event.results?.[0]?.[0]?.transcript?.trim();
+      if (text) void submitMockTranscript(text);
+    };
+    recognition.onerror = (event) => {
+      if (event.error !== "aborted") {
+        const messages = {
+          "audio-capture": "No microphone input is available. Connect or enable a microphone, check Windows Sound input and browser microphone permission, then reload. You can type the caller message instead.",
+          "not-allowed": "Microphone permission was denied. Allow microphone access for this browser in Windows privacy settings and the browser site settings, then reload.",
+          "no-speech": "No speech was detected. Check the selected microphone and speak again, or type the caller message.",
+          "network": "The browser speech service could not be reached. Check your connection or configure Azure Speech.",
+          "service-not-allowed": "This browser does not allow its speech service. Configure Azure Speech or type the caller message.",
+        };
+        setCallError(messages[event.error] || `Speech recognition failed (${event.error}). You can type the caller message instead.`);
+      }
+      recognitionRef.current = null;
+      setSpeechListening(false);
+    };
+    recognition.onend = () => {
+      recognitionRef.current = null;
+      setSpeechListening(false);
+    };
+
+    try {
+      recognitionRef.current = recognition;
+      recognition.start();
+      setSpeechListening(true);
+      setCallError("");
+    } catch (error) {
+      recognitionRef.current = null;
+      setSpeechListening(false);
+      setCallError(errorMessage(error));
+    }
+  }
+
+  async function startAzureRecording() {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setCallError("This browser cannot record microphone audio for Azure Speech.");
+      return;
+    }
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const mimeType = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus"]
+        .find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      const chunks = [];
+      recorder.ondataavailable = (event) => {
+        if (event.data.size) chunks.push(event.data);
+      };
+      recorder.onstop = () => {
+        window.clearTimeout(recordingTimerRef.current);
+        recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+        recordingStreamRef.current = null;
+        recorderRef.current = null;
+        setSpeechListening(false);
+        if (!chunks.length) {
+          setCallError("No audio was recorded. Check microphone permission and try again.");
+          return;
+        }
+        setTranscriptBusy(true);
+        setCallError("");
+        void (async () => {
+          try {
+            const wav = await encodeRecordingAsWav(new Blob(chunks, { type: recorder.mimeType }));
+            const updated = await sendAudioTranscript(activeCall.id, wav, speechLanguage);
+            setActiveCall(updated);
+          } catch (error) {
+            setCallError(errorMessage(error));
+          } finally {
+            setTranscriptBusy(false);
+          }
+        })();
+      };
+      recorder.onerror = () => setCallError("Microphone recording failed. Check the browser's microphone permission.");
+      recordingStreamRef.current = stream;
+      recorderRef.current = recorder;
+      recorder.start();
+      setSpeechListening(true);
+      setCallError("");
+      recordingTimerRef.current = window.setTimeout(() => {
+        if (recorder.state === "recording") recorder.stop();
+      }, 14000);
+    } catch (error) {
+      stream?.getTracks().forEach((track) => track.stop());
+      setCallError(error instanceof Error && error.name === "NotAllowedError"
+        ? "Microphone permission was denied. Allow microphone access and try again."
+        : errorMessage(error));
+    }
+  }
+
+  function stopSpeechInput() {
+    if (recorderRef.current?.state === "recording") {
+      window.clearTimeout(recordingTimerRef.current);
+      recorderRef.current.stop();
+      return;
+    }
+    recognitionRef.current?.stop();
+  }
+
+  function discardAzureRecording(updateState = true) {
+    const recorder = recorderRef.current;
+    if (recorder) {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      if (recorder.state === "recording") recorder.stop();
+    }
+    window.clearTimeout(recordingTimerRef.current);
+    recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+    recordingStreamRef.current = null;
+    recorderRef.current = null;
+    if (updateState) setSpeechListening(false);
   }
 
   async function submitMockTranscript(text) {
@@ -718,7 +990,7 @@ export default function App() {
             <span />
             {backendStatus === "checking" ? "Connecting…" : backendStatus === "offline" ? "Backend offline" : "Mock backend"}
           </span>
-          <span className="header-avatar">M</span>
+          <span className="header-avatar">{settings?.assistantName?.charAt(0).toUpperCase() ?? "C"}</span>
         </div>
       </header>
 
@@ -749,6 +1021,8 @@ export default function App() {
             <SettingsPanel
               settings={settings}
               voices={voices}
+              speechToTextMode={speechToTextMode}
+              textToSpeechMode={textToSpeechMode}
               loading={initialLoading}
               error={settingsError || (!settings ? initialError : "")}
               saving={saving}
@@ -762,12 +1036,28 @@ export default function App() {
               mockMode={mockMode}
               busy={callBusy}
               error={callError}
+              voiceNotice={voiceNotice}
               transcriptBusy={transcriptBusy}
+              speechToTextMode={speechToTextMode}
+              textToSpeechMode={textToSpeechMode}
+              speechLanguage={speechLanguage}
               onStartDemo={startDemo}
-              onAttend={() => void runCallAction(answerCall)}
+              onAttend={() => void attendCall()}
               onDecline={() => void runCallAction(declineCall)}
-              onEnd={() => void runCallAction(endCall)}
+              onEnd={() => {
+                releaseAudioPlayback();
+                recognitionRef.current?.abort();
+                stopSpeechInput();
+                void runCallAction(endCall);
+              }}
               onSendTranscript={submitMockTranscript}
+              speechListening={speechListening}
+              speechRecognitionSupported={speechToTextMode === "real"
+                ? Boolean(navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== "undefined")
+                : Boolean(getSpeechRecognitionConstructor())}
+              onStartSpeechInput={startSpeechInput}
+              onStopSpeechInput={stopSpeechInput}
+              onSpeechLanguageChange={setSpeechLanguage}
             />
           </div>
         </div>

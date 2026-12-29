@@ -37,9 +37,7 @@ export class CallService {
     const { store, telephony, events, mockMode } = this.dependencies;
     if (
       !mockMode ||
-      telephony.mode !== "mock" ||
-      this.dependencies.speechToText.mode !== "mock" ||
-      this.dependencies.textToSpeech.mode !== "mock"
+      telephony.mode !== "mock"
     ) {
       throw new HttpError(404, "NOT_FOUND", "Mock calls are disabled.");
     }
@@ -54,7 +52,7 @@ export class CallService {
   }
 
   async attend(id: string): Promise<CallRecord> {
-    const { store, telephony, textToSpeech, events } = this.dependencies;
+    const { store, telephony, events } = this.dependencies;
     const current = this.requireCall(id);
     this.requireMockCall(current);
     if (current.status !== "incoming") {
@@ -65,10 +63,9 @@ export class CallService {
     const status = await telephony.answerCall(providerCallId);
     const updated = this.updateStatus(current, status);
     const settings = store.getSettings();
-    const speech = await textToSpeech.synthesize(settings.introduction, settings.voiceId);
     const withTranscript = store.appendTranscript(updated.id, {
       speaker: "assistant",
-      text: speech.text,
+      text: settings.introduction,
     });
     if (!withTranscript) throw new HttpError(404, "CALL_NOT_FOUND", "Call not found.");
     events.publishCall(withTranscript, true);
@@ -111,6 +108,29 @@ export class CallService {
     const transcription = await speechToText.transcribe({ type: "mock-text", text });
     if (!transcription) throw new HttpError(400, "EMPTY_TRANSCRIPT", "Transcript text cannot be empty.");
     const updated = store.appendTranscript(id, { speaker: "caller", text: transcription });
+    if (!updated) throw new HttpError(404, "CALL_NOT_FOUND", "Call not found.");
+    events.publishCall(updated, true);
+    return updated;
+  }
+
+  async addAudioTranscript(
+    id: string,
+    audio: Uint8Array,
+    contentType: string,
+    language: string,
+  ): Promise<CallRecord> {
+    const { store, speechToText, events, mockMode } = this.dependencies;
+    if (!mockMode || speechToText.mode !== "real") {
+      throw new HttpError(503, "SPEECH_PROVIDER_UNAVAILABLE", "Configure Azure Speech credentials to transcribe recorded audio.");
+    }
+    const call = this.requireCall(id);
+    this.requireMockCall(call);
+    if (call.status !== "listening" && call.status !== "speaking") {
+      throw new HttpError(409, "INVALID_CALL_STATE", "The demo call must be answered before sending audio.");
+    }
+    const text = await speechToText.transcribe({ type: "audio", audio, contentType, language });
+    if (!text) throw new HttpError(400, "EMPTY_TRANSCRIPT", "No speech was recognized.");
+    const updated = store.appendTranscript(id, { speaker: "caller", text });
     if (!updated) throw new HttpError(404, "CALL_NOT_FOUND", "Call not found.");
     events.publishCall(updated, true);
     return updated;
@@ -179,11 +199,7 @@ export class CallService {
   }
 
   private requireMockCall(call: CallRecord): void {
-    if (
-      !call.isMock ||
-      this.dependencies.telephony.mode !== "mock" ||
-      this.dependencies.textToSpeech.mode !== "mock"
-    ) {
+    if (!call.isMock || this.dependencies.telephony.mode !== "mock") {
       throw new HttpError(503, "TELEPHONY_PROVIDER_UNAVAILABLE", "Real telephony control is not configured.");
     }
   }

@@ -69,6 +69,33 @@ export async function sendMockTranscript(id, text) {
   })).call;
 }
 
+export async function sendAudioTranscript(id, audio, language) {
+  const response = await fetch(`${apiBase}/api/mock/calls/${encodeURIComponent(id)}/audio?language=${encodeURIComponent(language)}`, {
+    method: "POST",
+    headers: { "Content-Type": "audio/wav" },
+    body: audio,
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(payload?.error?.message ?? `The API request failed (${response.status}).`);
+  }
+  return payload.call;
+}
+
+export async function synthesizeSpeech(text, voiceId, voiceMode) {
+  const response = await fetch(`${apiBase}/api/speech/synthesize`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, voiceId, voiceMode }),
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    throw new Error(payload?.error?.message ?? `The API request failed (${response.status}).`);
+  }
+  if (!response.headers.get("content-type")?.startsWith("audio/")) return null;
+  return response.blob();
+}
+
 export async function answerCall(id) {
   return (await request(`/calls/${encodeURIComponent(id)}/answer`, { method: "POST" })).call;
 }

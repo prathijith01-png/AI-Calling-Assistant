@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import request from "supertest";
 import { createApp } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
 import { SqliteStore } from "../src/db/store.js";
 import { CallEventBus } from "../src/realtime/events.js";
 import { signWebhookPayload } from "../src/security/webhooks.js";
-import { MockSpeechToTextProvider } from "../src/providers/speech-to-text.js";
+import { AzureSpeechToTextProvider, MockSpeechToTextProvider } from "../src/providers/speech-to-text.js";
 import { MockTelephonyProvider } from "../src/providers/telephony.js";
 import { MockTextToSpeechProvider } from "../src/providers/text-to-speech.js";
 
@@ -53,6 +54,7 @@ function sendSignedWebhook(path: string, body: Record<string, unknown>) {
 describe("assistant settings", () => {
   it("returns defaults and persists valid updates", async () => {
     const initial = await request(app).get("/api/assistant/settings").expect(200);
+    expect(initial.body.settings.assistantName).toBe("Chinthamani");
     expect(initial.body.settings.voiceMode).toBe("friendly");
     expect(initial.body.responseInstructions).toContain("natural, and conversational");
     expect(initial.body.responseInstructions).toContain("Tamil or Tanglish");
@@ -98,6 +100,52 @@ describe("assistant settings", () => {
     expect(response.body.voices.map((voice: { id: string }) => voice.id))
       .toEqual(["olivia", "daniel", "iniya-ta"]);
     expect(response.body.voices.every((voice: { mock: boolean }) => voice.mock)).toBe(true);
+  });
+
+  it("persists a browser speech voice and uses its text for the demo introduction", async () => {
+    const settings = await request(app).put("/api/assistant/settings").send({
+      assistantName: "Maya",
+      introduction: "வணக்கம், எப்படி உதவலாம்?",
+      customInstructions: "",
+      voiceMode: "friendly",
+      voiceId: "browser:ta-IN%20voice",
+    }).expect(200);
+    expect(settings.body.settings.voiceId).toBe("browser:ta-IN%20voice");
+
+    const call = await startDemoCall();
+    const answered = await request(app).post(`/api/calls/${call.id}/answer`).expect(200);
+    expect(answered.body.call.transcript[0].text).toBe("வணக்கம், எப்படி உதவலாம்?");
+  });
+});
+
+describe("Azure speech configuration and audio validation", () => {
+  it("treats blank Azure environment values as unconfigured and requires both values together", async () => {
+    const config = loadConfig({ AZURE_SPEECH_KEY: " ", AZURE_SPEECH_REGION: " " });
+    expect(config.azureSpeechKey).toBeUndefined();
+    expect(config.azureSpeechRegion).toBeUndefined();
+    expect(loadConfig({ HF_TOKEN: "hf_test-token" }).huggingFaceToken).toBe("hf_test-token");
+    expect(() => loadConfig({ AZURE_SPEECH_KEY: "configured-key" })).toThrow(
+      "AZURE_SPEECH_KEY and AZURE_SPEECH_REGION must be configured together.",
+    );
+  });
+
+  it("rejects malformed WAV audio as a client error", async () => {
+    const azureApp = createApp({
+      config: { corsOrigins: ["http://localhost:5173"], webhookSecret, mockMode: true },
+      store,
+      events,
+      telephony: new MockTelephonyProvider(),
+      speechToText: new AzureSpeechToTextProvider("not-a-real-key", "eastus"),
+      textToSpeech: new MockTextToSpeechProvider(),
+    });
+    const call = (await request(azureApp).post("/api/mock/calls").expect(201)).body.call;
+    await request(azureApp).post(`/api/calls/${call.id}/answer`).expect(200);
+    const response = await request(azureApp)
+      .post(`/api/mock/calls/${call.id}/audio?language=mixed`)
+      .set("Content-Type", "audio/wav")
+      .send(Buffer.from("not a wav file"))
+      .expect(400);
+    expect(response.body.error.code).toBe("INVALID_AUDIO");
   });
 });
 

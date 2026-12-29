@@ -18,8 +18,8 @@ import type {
 type Row = Record<string, SQLOutputValue>;
 
 const defaultSettings: AssistantSettingsInput = {
-  assistantName: "Maya",
-  introduction: "Hi, thanks for calling. I’m Maya, your virtual assistant. How can I help you today?",
+  assistantName: "Chinthamani",
+  introduction: "Hi, thanks for calling. I’m Chinthamani, your virtual assistant. How can I help you today?",
   customInstructions: "Be warm and concise. Ask one question at a time, and make sure the caller feels heard.",
   voiceMode: "friendly",
   voiceId: "olivia",

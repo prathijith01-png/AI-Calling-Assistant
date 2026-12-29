@@ -14,6 +14,27 @@ const envSchema = z.object({
   CORS_ORIGINS: z.string().default("http://localhost:5173,http://127.0.0.1:5173"),
   WEBHOOK_SECRET: z.string().min(32).optional(),
   MOCK_MODE: z.enum(["true", "false"]).default("true"),
+  AZURE_SPEECH_KEY: z.preprocess(
+    (value) => typeof value === "string" && !value.trim() ? undefined : value,
+    z.string().trim().min(1).optional(),
+  ),
+  AZURE_SPEECH_REGION: z.preprocess(
+    (value) => typeof value === "string" && !value.trim() ? undefined : value,
+    z.string().trim().regex(/^[a-z0-9-]+$/).optional(),
+  ),
+  HF_TOKEN: z.preprocess(
+    (value) => typeof value === "string" && !value.trim() ? undefined : value,
+    z.string().trim().regex(/^hf_.+$/).optional(),
+  ),
+  HF_SPACE_ID: z.string().trim().regex(/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/)
+    .default("ai4bharat/indic-parler-tts"),
+}).superRefine((config, context) => {
+  if (Boolean(config.AZURE_SPEECH_KEY) !== Boolean(config.AZURE_SPEECH_REGION)) {
+    context.addIssue({
+      code: "custom",
+      message: "AZURE_SPEECH_KEY and AZURE_SPEECH_REGION must be configured together.",
+    });
+  }
 });
 
 export interface AppConfig {
@@ -23,6 +44,10 @@ export interface AppConfig {
   corsOrigins: string[];
   webhookSecret: string | undefined;
   mockMode: boolean;
+  azureSpeechKey: string | undefined;
+  azureSpeechRegion: string | undefined;
+  huggingFaceToken: string | undefined;
+  huggingFaceSpaceId: string;
 }
 
 export function loadConfig(environment: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -38,5 +63,9 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): AppCon
     corsOrigins: parsed.data.CORS_ORIGINS.split(",").map((origin) => origin.trim()).filter(Boolean),
     webhookSecret: parsed.data.WEBHOOK_SECRET,
     mockMode: parsed.data.MOCK_MODE === "true",
+    azureSpeechKey: parsed.data.AZURE_SPEECH_KEY,
+    azureSpeechRegion: parsed.data.AZURE_SPEECH_REGION,
+    huggingFaceToken: parsed.data.HF_TOKEN,
+    huggingFaceSpaceId: parsed.data.HF_SPACE_ID,
   };
 }

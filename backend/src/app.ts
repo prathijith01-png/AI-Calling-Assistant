@@ -5,7 +5,7 @@ import { ZodError, z } from "zod";
 import type { AppConfig } from "./config.js";
 import { SqliteStore } from "./db/store.js";
 import { callStatuses, voiceModes, type ProviderMode, type TranscriptInput } from "./domain.js";
-import { HttpError } from "./errors.js";
+import { HttpError, ProviderError } from "./errors.js";
 import { CallEventBus, type CallEvent } from "./realtime/events.js";
 import { captureRawBody, verifyWebhookSignature } from "./security/webhooks.js";
 import { CallService } from "./services/calls.js";
@@ -29,6 +29,12 @@ const paginationSchema = z.object({
 
 const mockTranscriptSchema = z.object({
   text: z.string().trim().min(1).max(2000),
+}).strict();
+const speechLanguageSchema = z.enum(["mixed", "ta-IN", "en-IN"]);
+const synthesisSchema = z.object({
+  text: z.string().trim().min(1).max(2000),
+  voiceId: z.string().trim().min(1).max(100),
+  voiceMode: z.enum(voiceModes),
 }).strict();
 
 const incomingWebhookSchema = z.object({
@@ -105,16 +111,18 @@ export function createApp(dependencies: AppDependencies) {
     response.json(settingsResponse(store.getSettings()));
   });
 
-  app.put("/api/assistant/settings", (request, response) => {
+  app.put("/api/assistant/settings", async (request, response) => {
     const input = settingsSchema.parse(request.body);
-    if (!textToSpeech.listVoices().some((voice) => voice.id === input.voiceId)) {
+    const availableVoices = await textToSpeech.listVoices();
+    const isBrowserVoice = textToSpeech.mode === "mock" && /^browser:[A-Za-z0-9._~%-]+$/.test(input.voiceId);
+    if (!isBrowserVoice && !availableVoices.some((voice) => voice.id === input.voiceId)) {
       throw new HttpError(400, "UNSUPPORTED_VOICE", "The selected voice is not available from the configured text-to-speech provider.");
     }
     response.json(settingsResponse(store.saveSettings(input)));
   });
 
-  app.get("/api/voices", (_request, response) => {
-    response.json({ providerMode: textToSpeech.mode, voices: textToSpeech.listVoices() });
+  app.get("/api/voices", async (_request, response) => {
+    response.json({ providerMode: textToSpeech.mode, voices: await textToSpeech.listVoices() });
   });
 
   app.get("/api/calls/active", (_request, response) => {
@@ -141,6 +149,39 @@ export function createApp(dependencies: AppDependencies) {
     const input = mockTranscriptSchema.parse(request.body);
     const call = await calls.addMockTranscript(request.params.id, input.text);
     response.json({ call });
+  });
+
+  app.post(
+    "/api/mock/calls/:id/audio",
+    express.raw({ type: "audio/wav", limit: "2mb" }),
+    async (request, response) => {
+      if (!Buffer.isBuffer(request.body) || request.body.length === 0) {
+        throw new HttpError(400, "INVALID_AUDIO", "Request body must contain a WAV audio recording.");
+      }
+      const { language } = z.object({ language: speechLanguageSchema }).parse(request.query);
+      const call = await calls.addAudioTranscript(
+        request.params.id,
+        request.body,
+        request.get("content-type") ?? "audio/wav",
+        language,
+      );
+      response.json({ call });
+    },
+  );
+
+  app.post("/api/speech/synthesize", async (request, response) => {
+    const input = synthesisSchema.parse(request.body);
+    const voices = await textToSpeech.listVoices();
+    const isBrowserVoice = textToSpeech.mode === "mock" && input.voiceId.startsWith("browser:");
+    if (!isBrowserVoice && !voices.some((voice) => voice.id === input.voiceId)) {
+      throw new HttpError(400, "UNSUPPORTED_VOICE", "The selected voice is not available from the configured text-to-speech provider.");
+    }
+    const result = await textToSpeech.synthesize(input.text, input.voiceId, input.voiceMode);
+    if (!result.audio) {
+      response.json({ provider: result.provider, audioAvailable: false });
+      return;
+    }
+    response.status(200).type(result.audioContentType ?? "audio/wav").send(Buffer.from(result.audio));
   });
 
   app.post("/api/calls/:id/answer", async (request, response) => {
@@ -231,6 +272,12 @@ export function createApp(dependencies: AppDependencies) {
       });
       return;
     }
+    if (error instanceof ProviderError) {
+      response.status(502).json({
+        error: { code: "SPEECH_PROVIDER_ERROR", message: error.message },
+      });
+      return;
+    }
     if (error instanceof SyntaxError && "status" in error && error.status === 400) {
       response.status(400).json({
         error: { code: "INVALID_JSON", message: "Request body must contain valid JSON." },
@@ -239,7 +286,7 @@ export function createApp(dependencies: AppDependencies) {
     }
     if (typeof error === "object" && error !== null && "status" in error && error.status === 413) {
       response.status(413).json({
-        error: { code: "PAYLOAD_TOO_LARGE", message: "Request body exceeds the 32 KB limit." },
+        error: { code: "PAYLOAD_TOO_LARGE", message: "Request body exceeds the configured size limit." },
       });
       return;
     }
